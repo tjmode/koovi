@@ -34,6 +34,20 @@ wait_for_background_tasks: false
 # and says "done" once they finish and Claude wraps up. Shells and monitors never hold it back.
 wait_for_agents: true
 
+# Away from the computer (asleep, out). true: no voice and no light. Instead a short Discord message
+# when Claude asks you something, needs a permission, or stops on an error. Claude can also send you a
+# report you asked for ("message me once it is live"). Click "I'm away" in the menu bar, or tell Claude.
+# Needs your Discord webhook first: Claude Code asks for it when you install Koovi
+# (/plugin configure koovi@koovi), or use "Connect Discord…" in the menu bar. It is kept in
+# ~/.koovi/discord-webhook, readable only by you, and never in this file.
+away: false
+away_for: [asking, permission, broke]   # add done to also hear about every finished task
+away_repeat_minutes: 5                  # an important report is sent again after this long, unless you are back
+# A question Claude ends with is sent only when that Claude says it is stuck: Koovi asks it first.
+# Your Discord user ID, so messages that need you tag you and your phone rings. Discord: Settings >
+# Advanced > Developer Mode on, then right-click your name > Copy User ID. Empty: no tag.
+discord_user_id:
+
 # How Koovi gets your attention.
 #   voice  talk (the normal way)
 #   quiet  never make a sound. Show the screen light instead (office, shared room).

@@ -12,6 +12,9 @@
     "SubagentStop": [
       { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/koovi.sh subagent_stop", "timeout": 10 }] }
     ],
+    "StopFailure": [
+      { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/koovi.sh stop_failure", "timeout": 10 }] }
+    ],
     "SessionEnd": [
       { "hooks": [{ "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}\"/koovi.sh session_end", "timeout": 10 }] }
     ]

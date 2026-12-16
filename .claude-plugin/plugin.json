@@ -1,7 +1,7 @@
 {
   "name": "koovi",
   "displayName": "Koovi",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "A voice that tells you which of your parallel sessions finished or needs an answer, and stays quiet the rest of the time.",
   "author": {
     "name": "tjmode",
@@ -16,5 +16,14 @@
     "multi-session",
     "accessibility",
     "macos"
-  ]
+  ],
+  "userConfig": {
+    "discord_webhook": {
+      "type": "string",
+      "title": "Discord webhook link (optional, for away mode)",
+      "description": "When you are away from the computer, Koovi sends a short Discord message instead of speaking. Paste a webhook link from your Discord server: Server Settings > Integrations > Webhooks > Copy Webhook URL. Leave it empty if you do not want this.",
+      "sensitive": true,
+      "required": false
+    }
+  }
 }

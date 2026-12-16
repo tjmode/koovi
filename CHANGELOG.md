@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.0.0
+
+- Away mode. Going to sleep or out while Claude works? Click "I'm away" in the menu bar, or tell
+  Claude "I'll be away, message me once it is live". Koovi stays silent and sends a short Discord
+  message instead: when Claude asks you something, needs a permission, or stops on an error
+  (rate limit, server error). Two lines, naming the project and the real reason: "Boss, Payments is
+  blocked: Claude needs permission to run `npm install`. Come back when you can."
+- Reports you ask for. Claude turns away on itself, keeps watching the work, and sends the result
+  with `/koovi:away send`. Something broken live goes `--important`: twice, five minutes apart,
+  unless you turned away off in between.
+- Connect Discord once, without a terminal: Claude Code asks for the webhook link when you install
+  Koovi (`/plugin configure koovi@koovi` later), or use "Connect Discord…" in the menu bar. The link
+  is kept in `~/.koovi/discord-webhook`, readable only by you, never in the settings file or the diary.
+- A question is sent only when Claude is really stuck. Koovi asks that Claude first (it answers
+  `KOOVI-STUCK:` with two lines, or `KOOVI-OK`), so "shall I do more?" never reaches your phone.
+  Reports go only when you asked for one, in two plain lines.
+- Messages that need you (stuck, permission, error, important report) tag you once
+  `discord_user_id` is set, and nobody else is ever pinged.
+- `koovi.sh set` wrote `key:value` with no space for a setting left empty in the file, which then
+  did not read. It keeps the space now.
+- Keys, tokens and passwords in a command are hidden before anything is sent. A finished task sends
+  nothing (add `done` to `away_for` if you want it). Away will not turn on without Discord, so you
+  never leave thinking you are covered when you are not.
+- 2.0 because this is the first time anything leaves your computer. Only away mode sends, only to
+  your own Discord, and only while it is on.
+- The menu bar icon turns into a walking figure while you are away. `/koovi:status`,
+  `/koovi:settings` and `/koovi:doctor` say so too, and the doctor checks the webhook still works
+  without posting anything.
+
 ## 1.0.0
 
 - Koovi 1.0: voice or screen light, quiet during calls, waits for research, an off switch,

@@ -10,6 +10,7 @@
 // Run:    koovi-menu ~/.koovi/bin/koovi 1.0.0
 // Checks: koovi-menu SHIM VERSION --peek 3    open the menu for 3 seconds, then quit
 //         koovi-menu SHIM VERSION --selftest  print the menu, press every item once, quit (use a fake shim)
+//         koovi-menu SHIM VERSION --keytest   send Cmd+A to a hidden text field: do shortcuts like Cmd+V work?
 
 import AppKit
 
@@ -17,11 +18,12 @@ let args = CommandLine.arguments
 let shim = args.count > 1 ? args[1] : NSHomeDirectory() + "/.koovi/bin/koovi"
 let myVersion = args.count > 2 ? args[2] : ""
 let selftest = args.contains("--selftest")
+let keytest = args.contains("--keytest")
 let peekSeconds: Double? = args.firstIndex(of: "--peek").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil }
 
 // one copy at a time; the pid and version inside let koovi.py find and replace this copy
 let lockFd: Int32 = {
-    if selftest { return -1 }
+    if selftest || keytest { return -1 }
     // the shim lives in ~/.koovi/bin, so the lock sits in ~/.koovi, where koovi.py looks for it
     let dir = ((shim as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
     let fd = open(dir + "/menu.lock", O_CREAT | O_RDWR, 0o644)
@@ -60,14 +62,21 @@ var termAction: sigaction = {
 _ = sigaction(SIGTERM, &termAction, nil)
 
 /// Run a Koovi command through the shim. Returns its exit code and what it printed.
-func koovi(_ words: [String]) -> (Int32, String) {
+/// `input` goes in on stdin, so a secret (the Discord link) is never in the arguments `ps` can see.
+func koovi(_ words: [String], input: String? = nil) -> (Int32, String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: shim)
     p.arguments = words
     let out = Pipe()
     p.standardOutput = out
     p.standardError = FileHandle.nullDevice
+    let feed = input.map { _ in Pipe() }
+    if let feed = feed { p.standardInput = feed } else { p.standardInput = FileHandle.nullDevice }
     do { try p.run() } catch { return (-1, "") }
+    if let feed = feed, let input = input {
+        feed.fileHandleForWriting.write(Data(input.utf8))
+        try? feed.fileHandleForWriting.close()
+    }
     let data = out.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
     return (p.terminationStatus, String(decoding: data, as: UTF8.self))
@@ -99,6 +108,9 @@ final class KooviMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     let header = NSMenuItem()
     let onItem = NSMenuItem()
+    let awayItem = NSMenuItem()
+    let awayLine = NSMenuItem()
+    let connectItem = NSMenuItem()
     let modeTitle = NSMenuItem()
     var modeItems: [NSMenuItem] = []
     let modeHint = NSMenuItem()
@@ -132,6 +144,10 @@ final class KooviMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         menu.addItem(note(header))
         menu.addItem(item(onItem, "Koovi on", #selector(toggleOn)))
+        menu.addItem(item(awayItem, "I'm away", #selector(toggleAway)))
+        menu.addItem(note(awayLine, indent: true))
+        menu.addItem(item(connectItem, "Connect Discord…", #selector(connectDiscord)))
+        connectItem.indentationLevel = 1
         menu.addItem(.separator())
         menu.addItem(note(item(modeTitle, "How it reaches you", nil)))
         for m in modes {
@@ -219,16 +235,15 @@ final class KooviMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // ------------------------------------------------------------------ drawing
 
-    func setIcon(on: Bool) {
+    func setIcon(on: Bool, away: Bool = false) {
         guard let button = status?.button else { return }
-        let names = on ? ["waveform"] : ["waveform.slash", "speaker.slash"]
-        let image = names.lazy.compactMap {
-            NSImage(systemSymbolName: $0, accessibilityDescription: on ? "Koovi" : "Koovi is off")
-        }.first
+        let names = !on ? ["waveform.slash", "speaker.slash"] : (away ? ["figure.walk", "moon.zzz", "waveform"] : ["waveform"])
+        let tip = !on ? "Koovi is off" : (away ? "Koovi: you are away, messages go to Discord" : "Koovi")
+        let image = names.lazy.compactMap { NSImage(systemSymbolName: $0, accessibilityDescription: tip) }.first
         image?.isTemplate = true
         button.image = image
         button.title = image == nil ? "K" : ""
-        button.toolTip = on ? "Koovi" : "Koovi is off"
+        button.toolTip = tip
     }
 
     func bold(_ s: String) -> NSAttributedString {
@@ -239,8 +254,9 @@ final class KooviMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let error = text("error") ?? ""
         let on = flag("enabled")
         let mode = text("mode") ?? "voice"
-        setIcon(on: on && error.isEmpty)
-        let switches = [onItem, callsItem, agentsItem, quietItem, mutedItem, testItem] + modeItems
+        let away = flag("away", false), ready = flag("away_ready", false)
+        setIcon(on: on && error.isEmpty, away: away && ready)
+        let switches = [onItem, awayItem, connectItem, callsItem, agentsItem, quietItem, mutedItem, testItem] + modeItems
         if !error.isEmpty {
             header.attributedTitle = bold("Koovi settings file has an error")
             modeHint.title = error
@@ -249,8 +265,17 @@ final class KooviMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         switches.forEach { $0.isEnabled = true }
         let say = modes.first { $0.key == mode }
-        header.attributedTitle = bold(on ? "Koovi is on · " + (say?.title.lowercased() ?? mode) : "Koovi is off · silent everywhere")
+        header.attributedTitle = bold(!on ? "Koovi is off · silent everywhere"
+            : (away && ready ? "Koovi · you are away" : "Koovi is on · " + (say?.title.lowercased() ?? mode)))
         onItem.state = on ? .on : .off
+        awayItem.state = away ? .on : .off
+        awayItem.isEnabled = on && (ready || away)  // turning it off always works; on needs Discord
+        if !ready {
+            awayLine.title = away ? "Discord not connected, so it still speaks" : "Connect Discord first"
+        } else {
+            awayLine.title = away ? "No voice. Questions and errors go to Discord" : "Messages go to Discord while you are away"
+        }
+        connectItem.title = ready ? "Change Discord link…" : "Connect Discord…"
         for it in modeItems {
             it.state = (it.representedObject as? String) == mode ? .on : .off
             it.isEnabled = on
@@ -340,6 +365,43 @@ final class KooviMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc func toggleAway() { change([["away", flag("away", false) ? "off" : "on"]]) }
+
+    /// A small box with hidden typing. The link goes to Koovi on stdin, never in a chat or an argument.
+    @objc func connectDiscord() {
+        if selftest {
+            let (rc, out) = koovi(["away", "webhook"], input: "https://discord.com/api/webhooks/1/selftest\n")
+            print("connect discord: code \(rc) \(out.split(separator: "\n").first ?? "")")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Connect Discord"
+        alert.informativeText = "Koovi messages you here while you are away.\n\nIn your Discord server: Server Settings › "
+            + "Integrations › Webhooks › New Webhook › Copy Webhook URL. Paste it below. It is kept on this Mac, readable only by you."
+        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        field.placeholderString = "https://discord.com/api/webhooks/…"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Connect")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let link = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if link.isEmpty { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let (rc, out) = koovi(["away", "webhook"], input: link + "\n")
+            DispatchQueue.main.async {
+                let done = NSAlert()
+                done.messageText = rc == 0 ? "Discord connected" : "Not connected"
+                done.informativeText = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                if rc == 0 { done.addButton(withTitle: "OK"); done.addButton(withTitle: "Send a test message") }
+                NSApp.activate(ignoringOtherApps: true)
+                if done.runModal() == .alertSecondButtonReturn { self.change([["away", "test"]]) }
+                self.refresh()
+            }
+        }
+    }
+
     @objc func toggleOn() { change([["set", "enabled", flag("enabled") ? "false" : "true"]]) }
     @objc func toggleCalls() { change([["set", "wait_for_mic", flag("wait_for_mic") ? "false" : "true"]]) }
     @objc func toggleAgents() { change([["set", "wait_for_agents", flag("wait_for_agents") ? "false" : "true"]]) }
@@ -395,6 +457,11 @@ final class KooviMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {
+        installEditMenu()
+        if keytest {
+            runKeytest()
+            return
+        }
         build()
         if selftest {
             runSelftest()
@@ -440,6 +507,48 @@ final class KooviMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         press(menu)
         exit(0)
+    }
+}
+
+/// Cmd+V, Cmd+C, Cmd+X, Cmd+A and Cmd+Z reach a text field only through the app's Edit menu. A menu bar
+/// icon shows no menu bar, so without this one the "Connect Discord" box took no paste (2026-11-28).
+/// It is never seen: an accessory app has no menu bar on screen.
+func installEditMenu() {
+    let main = NSMenu()
+    let editItem = NSMenuItem()
+    main.addItem(editItem)
+    let edit = NSMenu(title: "Edit")
+    editItem.submenu = edit
+    edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    edit.addItem(.separator())
+    edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    NSApp.mainMenu = main
+}
+
+/// Proof that shortcuts reach a text field in this very program: Cmd+A must select the whole hidden field.
+/// Cmd+A travels the same way as Cmd+V, and leaves your clipboard alone.
+func runKeytest() {
+    let win = NSWindow(contentRect: NSRect(x: -2000, y: -2000, width: 300, height: 60), styleMask: [.titled],
+                       backing: .buffered, defer: false)
+    let field = NSSecureTextField(frame: NSRect(x: 10, y: 20, width: 280, height: 24))
+    field.stringValue = "abcdefghij"
+    win.contentView!.addSubview(field)
+    win.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    win.makeFirstResponder(field)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        let editor = win.fieldEditor(false, for: field) as? NSTextView
+        editor?.setSelectedRange(NSRange(location: 0, length: 0))
+        let ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+                                  windowNumber: win.windowNumber, context: nil, characters: "a",
+                                  charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0)!
+        NSApp.sendEvent(ev)
+        let got = editor?.selectedRange().length ?? 0
+        print("keytest: Cmd+A selected \(got) of 10 characters: " + (got == 10 ? "shortcuts work" : "SHORTCUTS BROKEN"))
+        exit(got == 10 ? 0 : 1)
     }
 }
 

@@ -24,3 +24,5 @@ jobs:
         run: |
           xcrun swiftc -O -target arm64-apple-macos12 -o /tmp/koovi-menu menu/KooviMenu.swift
           test -x /tmp/koovi-menu
+      - name: Shortcuts like Cmd+V reach the menu's text boxes
+        run: /tmp/koovi-menu x 0 --keytest

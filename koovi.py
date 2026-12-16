@@ -13,6 +13,7 @@ Commands used by the hooks (they read a JSON payload on stdin):
   koovi.py permission     a tool needs your approval  (Codex PermissionRequest)
   koovi.py session_end    a session was closed        (SessionEnd)
   koovi.py subagent_stop  a subagent finished         (SubagentStop, diary only)
+  koovi.py stop_failure   a turn ended on an error    (StopFailure; a Discord message while you are away)
 
 Commands for you (the /koovi:koovi command in Claude Code runs these too):
   koovi.py status          version, mode, screen light, muted projects, last decisions
@@ -30,6 +31,8 @@ Commands for you (the /koovi:koovi command in Claude Code runs these too):
   koovi.py light test     show a demo flash
   koovi.py light off      clear the screen light
   koovi.py menu [show|hide|login on|login off]   the Koovi icon in the macOS menu bar
+  koovi.py away [on|off|webhook|test|forget]      away mode: a short Discord message instead of the voice
+  koovi.py away send [--important] [--project NAME] TEXT   a report Claude sends you while you are away
 """
 
 import contextlib
@@ -51,7 +54,7 @@ except ImportError:
     fcntl = None
     import msvcrt
 
-KOOVI_VERSION = "1.0.0"
+KOOVI_VERSION = "2.0.0"
 
 MAC, WINDOWS, LINUX = "mac", "windows", "linux"
 OS = MAC if sys.platform == "darwin" else (WINDOWS if os.name == "nt" else LINUX)
@@ -78,6 +81,7 @@ MENU_SRC = HERE / "menu" / "KooviMenu.swift"
 MENU_BIN = HERE / "menu" / "koovi-menu"          # the menu bar icon, shipped with Koovi (macOS)
 MENU_LOCK = STATE_DIR / "menu.lock"              # held by the running menu, with its pid inside
 LOGIN_ITEM = Path.home() / "Library" / "LaunchAgents" / "com.tjmode.koovi.menu.plist"
+WEBHOOK_FILE = STATE_DIR / "discord-webhook"     # away mode: your Discord webhook link. A secret: mode 600, never logged
 
 DEFAULTS = {
     "enabled": True,  # false: Koovi still keeps track of your sessions, but never speaks or flashes
@@ -95,6 +99,10 @@ DEFAULTS = {
     "remind_for": ["asking", "permission"],
     "menu_bar": True,  # macOS: the Koovi icon in the menu bar. "Hide from menu bar" sets this to false
     "mode": "voice",  # voice | quiet (screen light only) | auto (voice on headphones, light on speakers)
+    "away": False,  # true: you are not at the computer. No voice or light; a short Discord message instead
+    "away_for": ["asking", "permission", "broke"],  # which automatic messages go to Discord. Add "done" for finishes
+    "away_repeat_minutes": 5,  # an important report is sent a second time after this many minutes
+    "discord_user_id": None,  # your Discord user ID: messages that need you tag you, so the phone rings
     "light": {
         "enabled": True,
         "when": "instead_of_voice",  # or "always"
@@ -638,10 +646,46 @@ def duck_music(cfg):
                 log("music", app, f"turned down from {vol}% to {level}%")
         except Exception:
             pass
+    saved += pause_video_players(cfg)
     return saved
 
 
-BROWSERS = {"Brave Browser": "chromium", "Google Chrome": "chromium", "Safari": "safari"}
+# Local videos (a file opened in QuickTime) are paused like browser videos, so you miss nothing.
+VIDEO_PLAYERS = ("QuickTime Player",)
+QT_PAUSE = """tell application "QuickTime Player"
+  set out to {}
+  repeat with d in documents
+    try
+      if (playing of d) and not (muted of d) then
+        pause d
+        set end of out to (name of d)
+      end if
+    end try
+  end repeat
+  set AppleScript's text item delimiters to linefeed
+  return out as text
+end tell"""
+
+
+def pause_video_players(cfg):
+    """Pause playing, unmuted videos in QuickTime. Returns what to play again afterwards."""
+    if not cfg.get("browser_pause", True):
+        return []
+    paused = []
+    for app in VIDEO_PLAYERS:
+        if subprocess.run(["pgrep", "-xq", app]).returncode != 0:
+            continue  # not running: never launch it
+        try:
+            names = [n for n in (_osa(QT_PAUSE) or "").splitlines() if n]
+        except Exception:
+            names = []
+        for name in names:
+            paused.append((app, "paused", name))
+            log("music", app, f"paused {name}")
+    return paused
+
+
+BROWSERS ={"Brave Browser": "chromium", "Google Chrome": "chromium", "Safari": "safari"}
 BROWSER_SETTING_HINT = {"chromium": "View > Developer > Allow JavaScript from Apple Events",
                         "safari": "Develop > Allow JavaScript from Apple Events"}
 JS_DUCK = ("(function(){var n=0,L=%s,ms=document.querySelectorAll('video,audio');"
@@ -761,9 +805,16 @@ def restore_browsers(cfg, ducked):
 
 
 def restore_music(saved):
-    for app, vol in saved:
+    for item in saved:
         try:
-            _osa(f'tell application "{app}" to set sound volume to {vol}')
+            if len(item) == 3:  # a video Koovi paused: play it again, only if it is still paused
+                app, _, name = item
+                name = name.replace("\\", "\\\\").replace('"', '\\"')
+                _osa(f'tell application "{app}" to if not (playing of document "{name}") then play document "{name}"')
+                log("music", app, f"played {item[2]} again")
+            else:
+                app, vol = item
+                _osa(f'tell application "{app}" to set sound volume to {vol}')
         except Exception:
             pass
 
@@ -1442,10 +1493,509 @@ def cmd_menu(action="", *args):
     return 0
 
 
+# ----------------------------------------------------------------------------- away: a Discord message instead
+
+# The link Discord gives under Server Settings > Integrations > Webhooks > Copy Webhook URL.
+WEBHOOK_RE = re.compile(r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\d{5,30}/[A-Za-z0-9_-]{20,200}")
+WEBHOOK_ENV = "CLAUDE_PLUGIN_OPTION_DISCORD_WEBHOOK"  # what Claude Code hands hooks from the plugin's settings box
+USER_AGENT = f"DiscordBot (https://github.com/tjmode/koovi, {KOOVI_VERSION})"  # the format Discord asks for
+AWAY_KINDS = ("asking", "permission", "broke", "done")
+
+
+def is_webhook(url):
+    return bool(WEBHOOK_RE.fullmatch(str(url or "").strip()))
+
+
+def webhook_url():
+    """Your Discord webhook link, or "". The file stays readable by you alone."""
+    try:
+        url = WEBHOOK_FILE.read_text().strip()
+    except OSError:
+        return ""
+    if url and OS != WINDOWS and WEBHOOK_FILE.stat().st_mode & 0o077:
+        WEBHOOK_FILE.chmod(0o600)
+        log("away", "-", "the webhook file could be read by others; made it private again")
+    return url
+
+
+def save_webhook(url):
+    """Write the link so only you can read it: made private before the first byte goes in."""
+    STATE_DIR.mkdir(exist_ok=True)
+    tmp = WEBHOOK_FILE.with_name(f"{WEBHOOK_FILE.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(url.strip() + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, WEBHOOK_FILE)
+
+
+def sync_webhook_from_plugin(st):
+    """Claude Code keeps the link from the plugin's settings box in secure storage and hands it only to hooks.
+    Copy a new one into the private file, so a report Claude sends and the menu bar can use it too."""
+    url = os.environ.get(WEBHOOK_ENV, "").strip()
+    if not url:
+        return
+    import hashlib
+    seen = hashlib.sha256(url.encode()).hexdigest()[:16]
+    if st.get("webhook_env") == seen:
+        return  # this exact value was handled before
+    st["webhook_env"] = seen
+    if not is_webhook(url):
+        log("away", "-", "the Discord link in the plugin settings is not a webhook link; "
+                         "change it with /plugin configure koovi@koovi")
+    elif url != webhook_url():
+        save_webhook(url)
+        log("away", "-", "Discord webhook saved from the plugin settings")
+
+
+def scrub(text, url=None):
+    """Never let the webhook link, or its secret part, reach the diary or the screen."""
+    text = str(text)
+    url = webhook_url() if url is None else url
+    if url:
+        text = text.replace(url, "<webhook>")
+        token = url.rstrip("/").rsplit("/", 1)[-1]
+        if len(token) >= 8:
+            text = text.replace(token, "<secret>")
+    return text
+
+
+SECRET_PATTERNS = (
+    (re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 ***"),
+    (re.compile(r"(?i)([\w.-]*(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|apikey|auth|credential|private[_-]?key)[\w.-]*)"
+                r"(\s*[=:]\s*)(['\"]?)[^\s'\"]+\3"), r"\1\2***"),
+    (re.compile(r"(?i)(--?[\w-]*(?:token|secret|password|key|auth)[\w-]*)(\s+)(?!-)\S+"), r"\1\2***"),
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1***@"),
+    (re.compile(r"https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api(?:/v\d+)?/webhooks/\S+"), "<a webhook link>"),
+    (re.compile(r"\b(?:sk|pk|rk|ghp|gho|ghs|github_pat|xox[abprs]|AKIA|ASIA|AIza)[A-Za-z0-9_-]{10,}"), "***"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"), "***"),  # a JWT
+    (re.compile(r"(?<![\w/.-])(?=[A-Za-z0-9_+=-]*[a-z])(?=[A-Za-z0-9_+=-]*[A-Z])(?=[A-Za-z0-9_+=-]*\d)[A-Za-z0-9_+=-]{24,}"), "***"),
+    (re.compile(r"(?<![\w/.-])[0-9a-fA-F]{32,}\b"), "***"),
+)
+
+
+def redact(text):
+    """Hide what looks like a password, key or token before anything goes to Discord."""
+    text = str(text or "")
+    for pattern, hidden in SECRET_PATTERNS:
+        text = pattern.sub(hidden, text)
+    return text
+
+
+def _md(text):
+    """A project name inside **bold**: Discord's own marks in it are shown, not obeyed."""
+    return re.sub(r"([\\*_~|`>])", r"\\\1", str(text))
+
+
+def _short(text, limit):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def away_greeting(cfg):
+    who = str(cfg.get("user") or "boss").strip()
+    return who[:1].upper() + who[1:]
+
+
+def away_text(cfg, kind, project, detail=""):
+    """The message for an automatic event: two lines, the project and the real reason."""
+    head = f"{away_greeting(cfg)}, **{_md(project)}**"
+    detail = _short(redact(detail), 220).rstrip(" .")
+    if kind in ("done", "also_done"):
+        return f"{head} is done."
+    if kind == "asking":
+        first = f"{head} needs your answer: {detail}" if detail else f"{head} needs your answer."
+    elif kind == "permission":
+        first = f"{head} is blocked: Claude needs permission to {detail}." if detail else \
+                f"{head} is blocked: Claude needs your permission."
+    elif kind == "broke":
+        first = f"{head} stopped: {detail}." if detail else f"{head} stopped with an error."
+    else:
+        first = f"{head}: {detail}" if detail else head
+    return f"{first}\nCome back when you can."
+
+
+def report_text(cfg, project, text):
+    """A report Claude writes for you: its first three lines, after your name and the project."""
+    lines = [_short(redact(ln), 400) for ln in str(text or "").splitlines() if ln.strip()][:3]
+    return f"{away_greeting(cfg)}, **{_md(project)}**: " + "\n".join(lines)
+
+
+def describe_tool(name, tool_input, limit=80):
+    """What Claude is asking to do, in a few words: run `npm install`, edit `app.py`, open example.com."""
+    if isinstance(tool_input, str):
+        try:
+            tool_input = json.loads(tool_input)
+        except Exception:
+            tool_input = {"command": tool_input}
+    tool_input = tool_input if isinstance(tool_input, dict) else {}
+    name = str(name or "")
+    command = tool_input.get("command") or tool_input.get("cmd")
+    if isinstance(command, list):
+        command = " ".join(str(x) for x in command)
+    if command:
+        first = redact(str(command).strip().splitlines()[0] if str(command).strip() else "")
+        return f"run `{_short(first, limit).replace('`', chr(39))}`"
+    path = tool_input.get("file_path") or tool_input.get("notebook_path") or tool_input.get("path")
+    if path:
+        verb = "read" if name in ("Read", "Glob", "Grep") else "edit"
+        return f"{verb} `{Path(str(path)).name}`"
+    if tool_input.get("url"):
+        from urllib.parse import urlparse
+        return f"open {urlparse(str(tool_input['url'])).netloc or 'a web page'}"
+    if name.startswith("mcp__"):
+        parts = name.split("__")
+        return f"use {parts[-1]} ({parts[1]})" if len(parts) >= 3 else f"use {name}"
+    return f"use {name}" if name else ""
+
+
+def last_tool_call(path):
+    """The newest tool Claude asked for in the last turn: the one a permission prompt waits on."""
+    if not path:
+        return None
+    try:
+        lines = read_tail(Path(path)).splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            entry = read_entry(json.loads(line))
+        except Exception:
+            continue
+        if not entry:
+            continue
+        who, _, _, tools = entry
+        if who == "assistant" and tools:
+            return tools[-1]
+        if who == "user":
+            return None
+    return None
+
+
+FAILURES = {"rate_limit": "Claude hit its rate limit", "server_error": "Claude's server had an error",
+            "authentication_failed": "Claude could not sign in", "billing_error": "a billing problem",
+            "max_output_tokens": "the reply got too long", "account_on_hold": "the Claude account is on hold",
+            "model_not_found": "the model was not found", "invalid_request": "Claude Code sent a bad request"}
+
+
+def failure_reason(payload):
+    error = str(payload.get("error") or "unknown")
+    reason = FAILURES.get(error, error.replace("_", " "))
+    details = _short(payload.get("error_details") or "", 100)
+    return f"{reason} ({details})" if details else reason
+
+
+STUCK_MARK = "KOOVI-STUCK:"
+NOT_STUCK_MARK = "KOOVI-OK"
+HOOK_OUTPUT = {}  # what a hook answers Claude Code on stdout (a Stop hook can ask Claude to go on once)
+
+
+def ask_if_stuck_reason():
+    return (f"[Koovi] The user is away from the computer and will not see your question for a while. "
+            f"Decide: are you stuck, so the work cannot go on without their answer? "
+            f"If yes, reply with only `{STUCK_MARK}` and then two short lines in plain words for their phone: "
+            f"line 1 what you need from them, line 2 what happens meanwhile. No code, file names or commands. "
+            f"If no (an offer, a check-in, or the work is finished), reply with only `{NOT_STUCK_MARK}`. "
+            f"Do nothing else; Koovi sends the message for you.")
+
+
+def from_claude_code(payload):
+    """Only Claude Code is known to read a Stop hook's answer; Codex and Cursor get no question back."""
+    return payload.get("hook_event_name") == "Stop" and "/.claude/" in str(payload.get("transcript_path") or "")
+
+
+def ask_if_stuck(cfg, s, payload, spoken, now, **why):
+    """Away, and the reply ends in a question. Koovi cannot tell "I am stuck" from "shall I do more?",
+    so it asks that Claude once, and sends only what Claude says is stuck."""
+    s["last_spoken"] = now  # the idle notice a minute later is the same question: nothing more to do
+    if not from_claude_code(payload):
+        log("stop", spoken, "quiet: you are away, and a question is only sent when Claude says it is stuck", **why)
+        return
+    s["asked_if_stuck"] = now
+    HOOK_OUTPUT.update({"decision": "block", "reason": ask_if_stuck_reason()})
+    log("stop", spoken, "AWAY asked Claude whether it is stuck", **why)
+
+
+def stuck_answer(cfg, s, payload, spoken, now):
+    """Claude's answer to "are you stuck?". Only a stuck answer goes to Discord."""
+    s.pop("asked_if_stuck", None)
+    said = str(payload.get("last_assistant_message") or "")
+    if STUCK_MARK not in said:
+        log("stop", spoken, "quiet: you are away, and Claude says it is not stuck")
+        return
+    body = said.split(STUCK_MARK, 1)[1]
+    lines = [_short(redact(ln.strip(" `")), 300) for ln in body.splitlines() if ln.strip(" `")][:3]
+    if not lines:
+        lines = ["Claude is stuck and needs your answer."]
+    text = f"{away_greeting(cfg)}, **{_md(spoken)}** needs you: " + "\n".join(lines)
+    queue_away_post(text, spoken, "asking", tag=True)
+    log("stop", spoken, f"DISCORD stuck: {text.splitlines()[0]}")
+
+
+def away_kinds(cfg):
+    kinds = cfg.get("away_for")
+    kinds = kinds if isinstance(kinds, list) else DEFAULTS["away_for"]
+    return {"done", "also_done"} | set(kinds) if "done" in kinds else set(kinds)
+
+
+def away_active(cfg):
+    """Away on, and a webhook to send with. Away without one is not away: Koovi speaks, as it always did."""
+    return cfg.get("away") is True and bool(webhook_url())
+
+
+def away_notice(cfg):
+    if cfg.get("away") is True:
+        if webhook_url():
+            return "Koovi is AWAY: no voice; Claude's questions, permissions and errors go to Discord. Back? koovi.sh away off\n"
+        return "Koovi is set to AWAY, but no Discord webhook is set, so it still speaks. Connect Discord in the menu bar\n"
+    return ""
+
+
+def http_request(method, url, body=None, timeout=10):
+    """(status, body bytes, headers). Network trouble raises."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, data=body, method=method,
+                                 headers={"User-Agent": USER_AGENT, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read(), dict(r.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, e.read() or b"", dict(e.headers or {})
+
+
+def _network_problem(exc, url):
+    said = scrub(f"{type(exc).__name__}: {exc}", url)
+    if "CERTIFICATE_VERIFY_FAILED" in said:
+        said += ". This Python cannot check web certificates: run 'Install Certificates.command' in its Applications folder"
+    return f"could not reach Discord ({_short(said, 200)})"
+
+
+WEBHOOK_GONE = "Discord says this webhook was deleted or the link is wrong. Connect Discord again"
+
+
+def discord_user(cfg=None):
+    who = str((cfg or load_config()).get("discord_user_id") or "").strip()
+    return who if re.fullmatch(r"\d{15,22}", who) else ""
+
+
+def discord_send(text, url=None, tag=False):
+    """Post one message. Returns (sent, why not, worth trying again later).
+    tag: ping you by name, when your user ID is set; nobody else is ever pinged."""
+    url = url or webhook_url()
+    if not url:
+        return False, "no Discord webhook set. Connect Discord in the Koovi menu bar, or /plugin configure koovi@koovi", False
+    who = discord_user() if tag else ""
+    content = (f"<@{who}> " if who else "") + str(text)
+    mentions = {"parse": [], "users": [who]} if who else {"parse": []}
+    body = json.dumps({"content": content[:2000], "allowed_mentions": mentions}).encode()
+    for attempt in (1, 2):
+        try:
+            status, data, headers = http_request("POST", url, body)
+        except Exception as exc:
+            return False, _network_problem(exc, url), True
+        if 200 <= status < 300:
+            return True, "", False
+        if status == 429 and attempt == 1:  # Discord says when to try again
+            try:
+                wait = float(json.loads(data or b"{}").get("retry_after") or 0)
+            except Exception:
+                wait = 0
+            wait = wait or float(headers.get("Retry-After") or headers.get("retry-after") or 2)
+            time.sleep(max(0.0, min(60.0, wait)))
+            continue
+        if status in (401, 403, 404):
+            return False, WEBHOOK_GONE, False
+        return False, f"Discord answered {status}", status == 429 or status >= 500
+    return False, "Discord is holding messages back right now", True
+
+
+def check_webhook(url):
+    """Ask Discord whether this webhook exists, without posting anything. Returns (works, what Discord said)."""
+    try:
+        status, data, _ = http_request("GET", url)
+    except Exception as exc:
+        return None, _network_problem(exc, url)
+    if status == 200:
+        try:
+            name = json.loads(data).get("name") or "a webhook"
+        except Exception:
+            name = "a webhook"
+        return True, f"it posts as '{name}'"
+    if status in (401, 403, 404):
+        return False, WEBHOOK_GONE
+    return None, f"Discord answered {status}"
+
+
+TAGGED_KINDS = ("asking", "permission", "broke")  # you have to act: your phone should ring
+
+
+def queue_away_post(text, project, kind, delay=0, again=False, tag=None):
+    tag = kind in TAGGED_KINDS if tag is None else tag
+    spawn_detached("away-post", json.dumps({"text": text, "project": project, "kind": kind,
+                                            "delay": delay, "again": again, "tag": tag}))
+
+
+def post_with_retries(job, waits=(0, 15, 60)):
+    """Runs in the background: send, and try again a little later if the network or Discord was down."""
+    project = job.get("project", "-")
+    for n, wait in enumerate(waits):
+        time.sleep(wait)
+        if job.get("again") and not load_config().get("away"):
+            log("away", project, "second copy not sent: you are back (away is off)")
+            return False
+        sent, why, retry = discord_send(job["text"], tag=bool(job.get("tag")))
+        if sent:
+            log("away", project, f"sent to Discord{' again' if job.get('again') else ''}", kind=job.get("kind"),
+                tagged=True if job.get("tag") and discord_user(load_config()) else None)
+            return True
+        last = n == len(waits) - 1 or not retry
+        log("away", project, f"ERROR not sent to Discord: {why}" + ("" if last else ", trying again"), kind=job.get("kind"))
+        if last:
+            return False
+    return False
+
+
+def cmd_away_post(job_json):
+    job = json.loads(job_json)
+    time.sleep(float(job.get("delay") or 0))
+    return 0 if post_with_retries(job) else 1
+
+
+def project_for_cwd(cwd):
+    """The project a command runs in: the session whose folder holds this one (Claude may have cd'd deeper)."""
+    cwd = str(cwd)
+    try:
+        sessions = json.loads(STATE_FILE.read_text()).get("sessions") or {}
+    except Exception:
+        sessions = {}
+    best = None
+    for s in sessions.values():
+        root = str(s.get("cwd") or "")
+        if root and (cwd == root or cwd.startswith(root.rstrip("/") + "/")) and (best is None or len(root) > len(best["cwd"])):
+            best = s
+    return (best or {}).get("folder") or Path(cwd).name, (best or {}).get("rename") or ""
+
+
+def read_webhook_input():
+    """The link, typed hidden in a Terminal or piped in (the menu bar does that). "" when nothing came."""
+    if sys.stdin is None:
+        return ""
+    try:
+        if sys.stdin.isatty():
+            import getpass
+            return getpass.getpass("Paste your Discord webhook link (it stays hidden), then press Return: ").strip()
+    except Exception:
+        return ""
+    try:
+        import select
+        ready, _, _ = select.select([sys.stdin], [], [], 2)
+        if not ready:
+            return ""
+    except Exception:
+        pass  # Windows cannot wait on a pipe; just read it
+    return (sys.stdin.readline() or "").strip()
+
+
+def cmd_away(action="", *args):
+    """koovi.sh away [on|off|webhook|test|forget|send ...]"""
+    cfg = load_config()
+    url = webhook_url()
+    if action == "":
+        state = "on" if cfg.get("away") is True else "off"
+        print(f"away: {state} · Discord: {'connected' if url else 'not connected'}")
+        if cfg.get("away") is True and not url:
+            print("away is on, but with no webhook Koovi still speaks. Connect Discord in the Koovi menu bar")
+        print("sent while away: " + ", ".join(k for k in AWAY_KINDS if k in away_kinds(cfg)))
+        return 0
+    if action in ("on", "off"):
+        return cmd_set("away", "true" if action == "on" else "false")
+    if action == "webhook":
+        new = read_webhook_input()
+        if not new:
+            print("No link came in. Connect Discord from the Koovi icon in the menu bar (Connect Discord…), "
+                  "or in Claude Code: /plugin configure koovi@koovi. Never paste the link in a chat.")
+            return 1
+        if not is_webhook(new):
+            print("not saved: that is not a Discord webhook link. It looks like https://discord.com/api/webhooks/123.../abc...")
+            return 1
+        works, said = check_webhook(new)
+        if works is False:
+            print(f"not saved: {said}")
+            return 1
+        save_webhook(new)
+        log("away", "-", "Discord webhook saved")
+        print(f"Discord connected: {said}." if works else f"Saved, but it could not be checked right now: {said}.")
+        print("Koovi will message you there while you are away. Try it: koovi.sh away test")
+        return 0
+    if action == "test":
+        sent, why, _ = discord_send(f"{away_greeting(cfg)}, this is Koovi. Messages while you are away reach you here.")
+        print("test message sent to Discord" if sent else f"not sent: {why}")
+        log("away", "-", "test message sent" if sent else f"ERROR test message not sent: {why}")
+        return 0 if sent else 1
+    if action == "forget":
+        if cfg.get("away") is True:
+            with contextlib.suppress(SettingsUnreadable):
+                set_config_value("away", False)
+        with contextlib.suppress(FileNotFoundError):
+            WEBHOOK_FILE.unlink()
+        log("away", "-", "Discord webhook removed")
+        print("Discord disconnected, and away is off. Koovi sends nothing anywhere now.")
+        return 0
+    if action == "send":
+        return cmd_away_send(cfg, *args)
+    print("usage: koovi.sh away [on | off | webhook | test | forget | send [--important] [--project NAME] TEXT]")
+    return 1
+
+
+def cmd_away_send(cfg, *args):
+    """A report Claude sends while you are away, when you asked for one. --important sends it twice."""
+    words, important, project = list(args), False, ""
+    while words and words[0].startswith("--"):
+        flag = words.pop(0)
+        if flag == "--important":
+            important = True
+        elif flag == "--project" and words:
+            project = words.pop(0)
+        else:
+            print(f"unknown option {flag}")
+            return 1
+    text = " ".join(words).replace("\\n", "\n").strip()
+    if not text:
+        print("usage: koovi.sh away send [--important] [--project NAME] TEXT")
+        return 1
+    if cfg.get("away") is not True:
+        print("not sent: away is off, so the user is here. Tell them in the chat instead.")
+        return 1
+    if not project:
+        folder, rename = project_for_cwd(os.getcwd())
+        project = project_settings(cfg, folder, rename)["say"]
+    message = report_text(cfg, project, text)
+    sent, why, _ = discord_send(message, tag=important)
+    if not sent:
+        log("away", project, f"ERROR report not sent to Discord: {why}")
+        print(f"not sent: {why}")
+        return 1
+    log("away", project, "DISCORD report: " + message.splitlines()[0], important=important or None)
+    print("sent to Discord:\n" + message)
+    if important:
+        minutes = float(cfg.get("away_repeat_minutes") or DEFAULTS["away_repeat_minutes"])
+        queue_away_post("Again: " + message, project, "report", delay=minutes * 60, again=True, tag=True)
+        print(f"important: it goes once more in {minutes:g} minutes, unless away is turned off")
+    return 0
+
+
 # ----------------------------------------------------------------------------- decisions
 
-def announce(cfg, st, s, sid, event, spoken, folder, kind, now, check_focus, question="", **why):
+def announce(cfg, st, s, sid, event, spoken, folder, kind, now, check_focus, question="", detail="", **why):
     spoken = spoken_with_session(st, s, sid, folder, spoken, now)
+    if cfg.get("away") is True:
+        if webhook_url():
+            return away_announce(cfg, s, event, spoken, kind, now, detail or question, **why)
+        log(event, spoken, "away is on, but no Discord webhook is set, so speaking instead", kind=kind)
+    if kind == "broke":
+        log(event, spoken, "noted: the turn ended on an error", **why)
+        return
     question = question_snippet(question, max_words=int(cfg.get("question_words") or 8), whole=True)
     voice_ok, sound_note = voice_allowed(cfg)  # sound, or the screen light instead: same ladder either way
     if voice_ok and in_quiet_hours(cfg):
@@ -1469,12 +2019,25 @@ def announce(cfg, st, s, sid, event, spoken, folder, kind, now, check_focus, que
         st["last_done_session"] = sid
     job = {"session": sid, "project": spoken, "folder": folder, "kind": kind, "line": line, "held": held,
            "spoken_at": now, "reminders": reminders,
-           "voice": voice_ok, "light": light_wanted(cfg, voice_ok), "question": question}
+           "voice": voice_ok, "light": light_wanted(cfg, voice_ok), "question": question,
+           "detail": _short(detail or question, 300)}
     spawn_worker(job)
     if held:
         log(event, spoken, f"HOLD {kind}: you are on that window. Only if you do nothing: {line}", **why)
     else:
         log(event, spoken, f"{announce_word(job)} {kind}: {line if voice_ok else sound_note + ', so no sound'}", **why)
+
+
+def away_announce(cfg, s, event, spoken, kind, now, detail, **why):
+    """You are away: no voice, no light, no focus check, no quiet hours. A short Discord message, if this kind is wanted."""
+    s["last_spoken"] = now
+    s["last_kind"] = kind
+    if kind not in away_kinds(cfg):
+        log(event, spoken, f"quiet: you are away, and '{kind}' is not sent to Discord (away_for)", kind=kind, **why)
+        return
+    text = away_text(cfg, kind, spoken, detail)
+    queue_away_post(text, spoken, kind)
+    log(event, spoken, f"DISCORD {kind}: {text.splitlines()[0]}", **why)
 
 
 # Background task types (Claude Code's labels) that always end and wake the session.
@@ -1506,6 +2069,9 @@ def capture_background(spoken, running, keep=50):
 
 def decide_stop(cfg, st, s, sid, payload, spoken, folder, now):
     if payload.get("stop_hook_active"):
+        if s.get("asked_if_stuck") and away_active(cfg):
+            return stuck_answer(cfg, s, payload, spoken, now)
+        s.pop("asked_if_stuck", None)
         log("stop", spoken, "quiet: stop_hook_active")
         return
     info = analyze_transcript(payload.get("transcript_path"))
@@ -1522,6 +2088,8 @@ def decide_stop(cfg, st, s, sid, payload, spoken, folder, now):
     T = cfg["timing"]
     why = {"took": f"{duration}s" if duration is not None else "unknown", "tools": tools,
            "background": len(running) or None, "agents": len(agents) or None, "kinds": task_kinds(running)}
+    if info["is_question"] and away_active(cfg):
+        return ask_if_stuck(cfg, s, payload, spoken, now, **why)
     asking = info["is_question"] and cfg.get("always_announce_questions", True)
     if not asking:  # a question back to you is always worth a word; other replies must earn it
         if agents and cfg.get("wait_for_agents", True):
@@ -1552,26 +2120,30 @@ def decide_stop(cfg, st, s, sid, payload, spoken, folder, now):
     announce(cfg, st, s, sid, "stop", spoken, folder, kind, now, check_focus=True, question=info["question"], **why)
 
 
-def decide_permission(cfg, st, s, sid, event, spoken, folder, now, **why):
+def decide_permission(cfg, st, s, sid, event, spoken, folder, now, detail="", **why):
     """Something is blocked waiting for your yes or no.
 
     Spoken at once even on that window. You answer these by clicking, and no hook tells us you did,
     so a held permission would speak two minutes after you already said yes."""
-    if not cfg.get("permission_always_speak", True):
+    if not cfg.get("permission_always_speak", True) and not away_active(cfg):
         chime(cfg)
         log(event, spoken, "CHIME permission", **why)
         return
     if now - s.get("last_spoken", 0) < cfg["timing"]["debounce_seconds"]:
         log(event, spoken, "quiet: just spoke for this session", **why)
         return
-    announce(cfg, st, s, sid, event, spoken, folder, "permission", now, check_focus=False, **why)
+    announce(cfg, st, s, sid, event, spoken, folder, "permission", now, check_focus=False, detail=detail, **why)
 
 
 def decide_notification(cfg, st, s, sid, payload, spoken, folder, now):
     ntype = payload.get("notification_type") or ""
     T = cfg["timing"]
     if ntype == "permission_prompt":
-        decide_permission(cfg, st, s, sid, "notification", spoken, folder, now, type=ntype)
+        detail = ""
+        if away_active(cfg):  # the notification only says "needs your permission"; the transcript says to do what
+            call = last_tool_call(payload.get("transcript_path"))
+            detail = describe_tool(*call) if call else ""
+        decide_permission(cfg, st, s, sid, "notification", spoken, folder, now, detail=detail, type=ntype)
     elif ntype == "idle_prompt":
         if s.get("last_spoken", 0) >= s.get("last_prompt", 0) and s.get("last_spoken"):
             log("notification", spoken, "quiet: already announced this turn", type=ntype)
@@ -1579,6 +2151,10 @@ def decide_notification(cfg, st, s, sid, payload, spoken, folder, now):
         info = analyze_transcript(payload.get("transcript_path"))
         if not info["is_question"]:
             log("notification", spoken, "quiet: idle, but nothing was asked", type=ntype)
+            return
+        if away_active(cfg):
+            log("notification", spoken, "quiet: you are away, and a question is only sent when Claude says it is stuck",
+                type=ntype)
             return
         announce(cfg, st, s, sid, "notification", spoken, folder, "asking", now, check_focus=True,
                  question=info["question"], type=ntype)
@@ -1592,6 +2168,16 @@ def decide_notification(cfg, st, s, sid, payload, spoken, folder, now):
                  question=detail, type=ntype)
     else:
         log("notification", spoken, "ignored", type=ntype or "?", msg=(payload.get("message") or "")[:80])
+
+
+def decide_failure(cfg, st, s, sid, payload, spoken, folder, now):
+    """The turn ended on an error (rate limit, server error). Claude has stopped; nobody may be there to see it."""
+    why = {"error": payload.get("error") or "unknown"}
+    if not away_active(cfg):
+        log("stop_failure", spoken, "noted: the turn ended on an error", **why)
+        return
+    announce(cfg, st, s, sid, "stop_failure", spoken, folder, "broke", now, check_focus=False,
+             detail=failure_reason(payload), **why)
 
 
 # ----------------------------------------------------------------------------- commands
@@ -1620,7 +2206,7 @@ def cmd_hook(event):
         folder = s.get("folder") or Path(cwd).name or cwd
         s.update({"folder": folder, "cwd": s.get("cwd") or cwd, "last_seen": now,
                   "first_seen": s.get("first_seen") or now})
-        if event in ("stop", "notification", "permission"):
+        if event in ("stop", "notification", "permission", "stop_failure"):
             s["rename"] = session_rename(payload.get("transcript_path")) or s.get("rename", "")
         proj = project_settings(cfg, folder, s.get("rename"))
         spoken = proj["say"]
@@ -1630,6 +2216,8 @@ def cmd_hook(event):
         if OS == MAC and cfg.get("menu_bar", True):
             with contextlib.suppress(Exception):
                 menu_keep_up()
+        with contextlib.suppress(Exception):
+            sync_webhook_from_plugin(st)
         if event == "prompt" and is_system_notice(payload.get("prompt")):
             s["last_wake"] = now  # background work woke the session; you did not type, so nothing is acknowledged
             s["ended"] = False
@@ -1639,7 +2227,7 @@ def cmd_hook(event):
             s["ended"] = False
             s.pop("awaiting_agents", None)  # a new ask from you; any agents still out show up on its stop again
             light_off(cfg, st, s)
-            log("prompt", spoken, "noted")
+            log("prompt", spoken, "noted", away=True if cfg.get("away") is True else None)
         elif event == "subagent_stop":
             says = " ".join(str(payload.get("last_assistant_message") or "").split()[:8])
             log("subagent", spoken, f"{payload.get('agent_type') or 'subagent'} finished", says=says or None)
@@ -1656,8 +2244,12 @@ def cmd_hook(event):
         elif event == "notification":
             decide_notification(cfg, st, s, sid, payload, spoken, folder, now)
         elif event == "permission":
-            decide_permission(cfg, st, s, sid, "permission", spoken, folder, now,
+            asked = payload.get("tool_input") or ({"command": payload["command"]} if payload.get("command") else {})
+            detail = describe_tool(payload.get("tool_name"), asked) if away_active(cfg) else ""
+            decide_permission(cfg, st, s, sid, "permission", spoken, folder, now, detail=detail,
                               tool=payload.get("tool_name") or payload.get("command"))
+        elif event == "stop_failure":
+            decide_failure(cfg, st, s, sid, payload, spoken, folder, now)
         else:
             log(event, spoken, "unknown event")
 
@@ -1687,18 +2279,31 @@ def cmd_announce(job_json):
             if s.get("last_spoken", 0) > spoken_at:
                 log("reminder", spoken, "skipped: something newer was announced")
                 return
-            if in_quiet_hours(cfg):
+            away_job = None
+            if away_active(cfg):  # you left after it was first said: it goes where you are now, once
+                if job["kind"] not in away_kinds(cfg) or job["kind"] == "asking":
+                    log("reminder", spoken, "skipped: you are away")
+                    return
+                s["last_spoken"] = time.time()
+                text = away_text(cfg, job["kind"], spoken, job.get("detail") or job.get("question", ""))
+                log("reminder", spoken, f"DISCORD {job['kind']}: you went away, so sent there: {text.splitlines()[0]}")
+                away_job = {"text": text, "project": spoken, "kind": job["kind"], "tag": True}
+            elif in_quiet_hours(cfg):
                 log("reminder", spoken, "skipped: quiet hours")
                 return
-            if not held and cfg.get("focus_check", True) and is_focused(folder)[0]:
+            elif not held and cfg.get("focus_check", True) and is_focused(folder)[0]:
                 log("reminder", spoken, "skipped: you are on that window")
                 return
-            kind = job["kind"] if held else "reminder"  # a held job finally says the line it was holding
-            line = job["line"] if held else pick_line(cfg, "reminder", spoken, st, question=job.get("question", ""))
-            now = time.time()
-            s["last_spoken"] = now
-            spoken_at = now
-            log("reminder", spoken, f"{announce_word(job)} {kind}: {line}")
+            else:
+                kind = job["kind"] if held else "reminder"  # a held job finally says the line it was holding
+                line = job["line"] if held else pick_line(cfg, "reminder", spoken, st, question=job.get("question", ""))
+                now = time.time()
+                s["last_spoken"] = now
+                spoken_at = now
+                log("reminder", spoken, f"{announce_word(job)} {kind}: {line}")
+        if away_job:
+            post_with_retries(away_job)
+            return
         intimate(cfg, job, line, kind)
 
 
@@ -1710,7 +2315,7 @@ def cmd_test(kind="done", project="Payments", *question):
     with locked_state() as st:
         line = pick_line(cfg, kind, project, st, question=" ".join(question))
     heard = cfg["voice"] if (OS != MAC or voice_installed(cfg["voice"])) else "the Mac's own voice"
-    print(off_notice(cfg) + f"[{heard}] {line}")
+    print(off_notice(cfg) + away_notice(cfg) + f"[{heard}] {line}")
     speak(cfg, line, obey_off=False)
     log("test", project, f"SPEAK {kind}: {line}")
     return 0
@@ -1888,6 +2493,15 @@ def cmd_doctor():
         check("screen light helper" + (f" ({helper})" if helper else " (will be built on first use)"),
               bool(helper) or can_build, "no helper and no Swift compiler; run: xcode-select --install")
     check(f"state folder writable ({STATE_DIR})", os.access(STATE_DIR, os.W_OK))
+    url = webhook_url()
+    if url:
+        works, said = check_webhook(url)
+        check("Discord connected for away mode" + (f" ({said})" if works else ""), works is not False, said)
+        if works is None:
+            print(f"  [??] could not check Discord right now: {said}")
+    if cfg.get("away") is True:
+        check("away is on" + (": messages go to Discord, no voice" if url else ""), bool(url),
+              "no Discord webhook, so Koovi still speaks. Connect Discord in the Koovi menu bar")
     print("all good" if ok else "something needs attention (see XX lines)")
     return 0 if ok else 1
 
@@ -1976,7 +2590,8 @@ def _set_line(lines, path, value):
         i, indent = hit
         if depth == len(keys) - 1:
             m = re.match(r"^(\s*[^#:]+?:\s*)([^#]*?)(\s*#.*)?$", lines[i])
-            lines[i] = m.group(1) + _yaml_value(value) + (("  " + m.group(3).strip()) if m.group(3) else "")
+            head = m.group(1) if m.group(1)[-1:].isspace() else m.group(1) + " "  # "key:" alone needs its space
+            lines[i] = head + _yaml_value(value) + (("  " + m.group(3).strip()) if m.group(3) else "")
             break
         parent_indent, start = indent, i + 1
         end = next((j for j in range(start, len(lines)) if lines[j].strip() and not lines[j].startswith(" " * (indent + 1))), len(lines))
@@ -2027,6 +2642,12 @@ def setting_problem(key, value):
         return f"'{key}' holds several values. Change it in {CONFIG_PATH}"
     if key == "mode" and value not in MODES:
         return "mode is voice, quiet or auto"
+    if key == "discord_user_id" and value not in (None, "", False) and not re.fullmatch(r"\d{15,22}", str(value)):
+        return ("discord_user_id is the long number from Discord: Settings > Advanced > Developer Mode on, "
+                "then right-click your name > Copy User ID")
+    if key == "away" and value is True and not webhook_url():
+        return ("away needs Discord first, or nobody hears anything. Connect Discord in the Koovi menu bar, "
+                "or in Claude Code: /plugin configure koovi@koovi")
     if key.startswith("quiet_hours."):
         if value in (None, False) or re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", str(value)):
             return ""
@@ -2037,6 +2658,23 @@ def setting_problem(key, value):
             isinstance(value, bool) or not isinstance(value, (int, float))):
         return f"{key} is a number"
     return ""
+
+
+def who_ran_me():
+    """For the diary: who flipped a switch - the menu, a Claude window (and its folder), or a Terminal."""
+    pid, names = os.getppid(), []
+    with contextlib.suppress(Exception):
+        for _ in range(4):
+            out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)], capture_output=True,
+                                 text=True, timeout=2).stdout.split(None, 1)
+            if len(out) < 2:
+                break
+            pid, names = int(out[0]), names + [Path(out[1].strip()).name]
+    if any(n.startswith("koovi-menu") for n in names):
+        return "menu"
+    if any(n == "claude" or n.startswith("Claude") for n in names):
+        return f"claude in {Path.cwd().name}"
+    return f"terminal in {Path.cwd().name}" if names else "unknown"
 
 
 def cmd_set(key="", *value):
@@ -2061,6 +2699,10 @@ def cmd_set(key="", *value):
     if key == "enabled" and new is False:
         light_clear_all(load_config())
         print("Koovi is off. It keeps track of your sessions but will not speak or flash until you turn it on.")
+    if key == "away":
+        log("away", "-", "you are away" if new else "you are back", by=who_ran_me())
+        print("You are away: no voice. Claude's questions, permissions and errors go to Discord." if new
+              else "Welcome back: Koovi speaks again, and nothing goes to Discord.")
     return 0
 
 
@@ -2116,6 +2758,8 @@ def settings_snapshot():
         "last_said": last_said(),
         "menu_bar": cfg.get("menu_bar", True) is not False,
         "login": LOGIN_ITEM.exists(),
+        "away": cfg.get("away") is True,
+        "away_ready": bool(webhook_url()),
     }
 
 
@@ -2166,13 +2810,15 @@ def cmd_settings(*args):
     q = snap["quiet_hours"]
     print("Quiet hours: " + (f"{q['start']} to {q['end']}" if q["start"] and q["end"] else "off"))
     print("Muted projects: " + (", ".join(snap["muted"]) or "none"))
+    print("Away, messages to Discord (away): " + ("on" if snap["away"] else "off")
+          + (" · Discord connected" if snap["away_ready"] else " · Discord not connected yet"))
     print(f"Settings file: {snap['config_path']}")
     return 0
 
 
 def cmd_status():
     cfg = load_config()
-    print(off_notice(cfg) + f"Koovi {KOOVI_VERSION}  settings: {CONFIG_PATH if CONFIG_PATH.exists() else 'built-in defaults (no settings file yet)'}")
+    print(off_notice(cfg) + away_notice(cfg) + f"Koovi {KOOVI_VERSION}  settings: {CONFIG_PATH if CONFIG_PATH.exists() else 'built-in defaults (no settings file yet)'}")
     cmd_light()
     muted = [k for k, v in (cfg.get("projects") or {}).items() if isinstance(v, dict) and v.get("mute")]
     print("muted projects: " + (", ".join(muted) if muted else "none"))
@@ -2204,11 +2850,13 @@ def main(argv):
         print(__doc__)
         return 1
     cmd, args = argv[1], argv[2:]
-    if cmd in ("prompt", "stop", "notification", "session_end", "subagent_stop", "permission"):
+    if cmd in ("prompt", "stop", "notification", "session_end", "subagent_stop", "permission", "stop_failure"):
         try:
             cmd_hook(cmd)
         except Exception as exc:  # never break Claude Code because of us
             log(cmd, "-", f"ERROR {type(exc).__name__}: {exc}")
+        if HOOK_OUTPUT:
+            print(json.dumps(HOOK_OUTPUT))
         return 0
     if cmd == "announce":
         try:
@@ -2232,6 +2880,14 @@ def main(argv):
         return cmd_menu_start()
     if cmd == "menu":
         return cmd_menu(*args)
+    if cmd == "away":
+        return cmd_away(*args)
+    if cmd == "away-post":
+        try:
+            return cmd_away_post(args[0])
+        except Exception as exc:
+            log("away", "-", f"ERROR {type(exc).__name__}: {scrub(exc)}")
+            return 1
     if cmd == "voices":
         return cmd_voices()
     if cmd == "voice":

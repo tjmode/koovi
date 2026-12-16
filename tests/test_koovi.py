@@ -50,6 +50,8 @@ class Sandbox(unittest.TestCase):
         koovi.MENU_LOCK = self.tmp / "menu.lock"
         koovi.LOGIN_ITEM = self.tmp / "LaunchAgents" / "koovi.plist"
         koovi.SPEECH_LOCK = self.tmp / "speech.lock"
+        koovi.WEBHOOK_FILE = self.tmp / "discord-webhook"
+        koovi.HOOK_OUTPUT.clear()
         self.jobs, self.detached = [], []
         koovi.spawn_worker = lambda job: self.jobs.append(job)
         koovi.spawn_detached = lambda *args: self.detached.append(args)
@@ -140,6 +142,12 @@ class ConfigReader(Sandbox):
         cfg = koovi.load_config()
         self.assertEqual(cfg["user"], koovi.DEFAULTS["user"])
         self.assertIn("ERROR reading", self.diary())
+
+    def test_set_fills_a_key_left_empty_with_nothing_after_its_colon(self):
+        koovi.CONFIG_PATH.write_text("user: boss\ndiscord_user_id:\nrate: 175\n")
+        koovi.set_config_value("discord_user_id", 123456789012345678)
+        self.assertIn("discord_user_id: 123456789012345678\n", koovi.CONFIG_PATH.read_text())
+        self.assertEqual(koovi.load_config()["discord_user_id"], 123456789012345678)
 
     def test_set_and_mute_keep_comments(self):
         koovi.EXAMPLE_CONFIG = ROOT / "config.example.yaml"
@@ -906,6 +914,445 @@ class MenuBarIcon(Sandbox):
         self.assertEqual(koovi.app_name("ffmpeg"), "ffmpeg")
 
 
+HOOK = "https://discord.com/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcdEFGH"
+
+
+class FakeDiscord:
+    """A real HTTP server on this machine that answers like Discord, so the sending code runs for real
+    without a message ever leaving the computer. `answers` is the status to give each request, in order."""
+
+    def __init__(self, answers=(204,)):
+        import http.server
+        import threading
+        self.answers, self.seen = list(answers), []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def handle_one(self, method):
+                n = int(self.headers.get("Content-Length") or 0)
+                outer.seen.append({"method": method, "path": self.path, "headers": dict(self.headers),
+                                   "body": json.loads(self.rfile.read(n) or b"null")})
+                status = outer.answers.pop(0) if outer.answers else 204
+                body = b""
+                if status == 429:
+                    body = b'{"message": "You are being rate limited.", "retry_after": 0.05, "global": false}'
+                elif status == 200:
+                    body = b'{"id": "1", "name": "Koovi"}'
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                self.handle_one("POST")
+
+            def do_GET(self):
+                self.handle_one("GET")
+
+            def log_message(self, *a):
+                pass
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}/api/webhooks/123456789012345678/SeCrEtToKeN0123456789abcdef"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class AwayMode(Sandbox):
+    """While you are away: no voice, a short Discord message for questions, permissions and errors."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(setattr, koovi, "mic_in_use", koovi.mic_in_use)
+        koovi.mic_in_use = lambda cfg=None: ""
+        self.addCleanup(setattr, koovi.time, "sleep", koovi.time.sleep)
+
+    def connect(self, url=HOOK):
+        koovi.save_webhook(url)
+
+    def go_away(self):
+        self.connect()
+        self.assertEqual(koovi.cmd_set("away", "true"), 0)
+        self.cfg = koovi.load_config()
+        self.cfg["focus_check"] = False
+
+    def posts(self):
+        return [json.loads(args[1]) for args in self.detached if args[0] == "away-post"]
+
+    def hook(self, event, **payload):
+        self.addCleanup(setattr, koovi, "hook_payload", koovi.hook_payload)
+        payload.update({"session_id": "s1", "cwd": str(self.tmp / "payments")})
+        koovi.hook_payload = lambda: payload
+        koovi.cmd_hook(event)
+
+    # --- the switch and the secret
+
+    def test_away_will_not_turn_on_without_discord(self):
+        self.assertEqual(koovi.cmd_away("on"), 1)
+        self.assertEqual(koovi.cmd_set("away", "true"), 1)
+        self.assertFalse(koovi.load_config()["away"])
+        self.connect()
+        self.assertEqual(koovi.cmd_away("on"), 0)
+        self.assertTrue(koovi.load_config()["away"])
+        self.assertEqual(koovi.cmd_away("off"), 0)
+        self.assertFalse(koovi.load_config()["away"])
+
+    def test_the_diary_says_who_turned_away_on_and_when_you_typed_while_away(self):
+        self.connect()
+        koovi.cmd_away("on")
+        self.assertRegex(self.diary(), r"you are away by=(menu|claude in |terminal in |unknown)")
+        self.hook("prompt", prompt="one quick thing")
+        self.assertIn("noted away=True", self.diary())
+
+    def test_the_webhook_file_is_private_and_fixed_if_opened_up(self):
+        self.connect()
+        self.assertEqual(koovi.WEBHOOK_FILE.stat().st_mode & 0o777, 0o600)
+        koovi.WEBHOOK_FILE.chmod(0o644)
+        self.assertEqual(koovi.webhook_url(), HOOK)
+        self.assertEqual(koovi.WEBHOOK_FILE.stat().st_mode & 0o777, 0o600)
+
+    def test_only_discord_webhook_links_are_taken(self):
+        self.assertTrue(koovi.is_webhook(HOOK))
+        self.assertTrue(koovi.is_webhook(HOOK.replace("discord.com", "discordapp.com")))
+        for bad in ("", "https://discord.com/channels/1/2", "http://discord.com/api/webhooks/123456789/abcdefghijklmnopqrstuvwx",
+                    "https://evil.com/api/webhooks/123456789012/abcdefghijklmnopqrstuvwxyz", HOOK + " extra"):
+            self.assertFalse(koovi.is_webhook(bad), bad)
+
+    def test_the_link_never_reaches_the_diary_or_the_screen(self):
+        self.connect()
+        self.assertNotIn("SeCr", koovi.scrub(f"failed for {HOOK}"))
+        self.assertEqual(koovi.scrub(f"x {HOOK} y"), "x <webhook> y")
+        self.assertEqual(koovi.scrub("token AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcdEFGH"), "token <secret>")
+
+    def test_the_plugin_settings_box_fills_the_private_file_once(self):
+        self.addCleanup(os.environ.pop, koovi.WEBHOOK_ENV, None)
+        os.environ[koovi.WEBHOOK_ENV] = HOOK
+        self.hook("prompt", prompt="hello")
+        self.assertEqual(koovi.webhook_url(), HOOK)
+        self.assertEqual(koovi.WEBHOOK_FILE.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(HOOK, self.diary())
+        self.assertEqual(self.diary().count("saved from the plugin settings"), 1)
+        self.hook("prompt", prompt="again")
+        self.assertEqual(self.diary().count("saved from the plugin settings"), 1, "handled once, not on every hook")
+        os.environ[koovi.WEBHOOK_ENV] = "not a link"
+        self.hook("prompt", prompt="third")
+        self.assertEqual(koovi.webhook_url(), HOOK, "a bad value never replaces a good link")
+
+    def test_a_link_piped_in_is_checked_with_discord_then_saved(self):
+        discord = FakeDiscord([200])
+        self.addCleanup(discord.close)
+        self.addCleanup(setattr, koovi, "is_webhook", koovi.is_webhook)
+        koovi.is_webhook = lambda url: url == discord.url
+        self.addCleanup(setattr, koovi, "read_webhook_input", koovi.read_webhook_input)
+        koovi.read_webhook_input = lambda: discord.url
+        self.assertEqual(koovi.cmd_away("webhook"), 0)
+        self.assertEqual(koovi.webhook_url(), discord.url)
+        self.assertEqual(discord.seen[0]["method"], "GET", "checking posts nothing to the channel")
+
+    def test_a_deleted_webhook_is_not_saved(self):
+        discord = FakeDiscord([404])
+        self.addCleanup(discord.close)
+        self.addCleanup(setattr, koovi, "is_webhook", koovi.is_webhook)
+        koovi.is_webhook = lambda url: True
+        self.addCleanup(setattr, koovi, "read_webhook_input", koovi.read_webhook_input)
+        koovi.read_webhook_input = lambda: discord.url
+        self.assertEqual(koovi.cmd_away("webhook"), 1)
+        self.assertEqual(koovi.webhook_url(), "")
+
+    def test_forget_removes_the_link_and_ends_away(self):
+        self.go_away()
+        self.assertEqual(koovi.cmd_away("forget"), 0)
+        self.assertFalse(koovi.WEBHOOK_FILE.exists())
+        self.assertFalse(koovi.load_config()["away"])
+
+    # --- what is sent, and what is not
+
+    def claude_path(self):
+        folder = self.tmp / ".claude" / "projects" / "p"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def test_a_question_is_not_sent_but_claude_is_asked_whether_it_is_stuck(self):
+        self.go_away()
+        path = transcript(self.claude_path() / "t.jsonl", tool_uses=2, assistant_text="Which one?\nPostgres or SQLite?")
+        self.hook("stop", transcript_path=str(path), hook_event_name="Stop",
+                  last_assistant_message="Which one?\nPostgres or SQLite?")
+        self.assertEqual((self.jobs, self.posts()), ([], []), "no voice, no light, no Discord yet")
+        self.assertEqual(koovi.HOOK_OUTPUT["decision"], "block")
+        self.assertIn("KOOVI-STUCK:", koovi.HOOK_OUTPUT["reason"])
+        self.assertIn("asked Claude whether it is stuck", self.diary())
+
+    def test_a_stuck_answer_goes_to_discord_and_tags_you(self):
+        self.go_away()
+        path = transcript(self.claude_path() / "t.jsonl", tool_uses=2, assistant_text="Postgres or SQLite?")
+        self.hook("stop", transcript_path=str(path), hook_event_name="Stop", last_assistant_message="Postgres or SQLite?")
+        koovi.HOOK_OUTPUT.clear()
+        self.hook("stop", transcript_path=str(path), hook_event_name="Stop", stop_hook_active=True,
+                  last_assistant_message="KOOVI-STUCK:\nI need to know: Postgres or SQLite.\nThe work waits until then.")
+        self.assertEqual(koovi.HOOK_OUTPUT, {}, "the second stop is let through: no loop")
+        [post] = self.posts()
+        self.assertEqual(post["text"], "Boss, **payments** needs you: I need to know: Postgres or SQLite.\n"
+                                       "The work waits until then.")
+        self.assertTrue(post["tag"])
+
+    def test_not_stuck_sends_nothing(self):
+        self.go_away()
+        path = transcript(self.claude_path() / "t.jsonl", tool_uses=2, assistant_text="Should I build it?")
+        self.hook("stop", transcript_path=str(path), hook_event_name="Stop", last_assistant_message="Should I build it?")
+        self.hook("stop", transcript_path=str(path), hook_event_name="Stop", stop_hook_active=True,
+                  last_assistant_message="KOOVI-OK")
+        self.assertEqual(self.posts(), [])
+        self.assertIn("Claude says it is not stuck", self.diary())
+
+    def test_a_question_is_left_alone_when_you_are_here(self):
+        self.connect()
+        path = transcript(self.claude_path() / "t.jsonl", tool_uses=2, assistant_text="Ship it?")
+        self.hook("stop", transcript_path=str(path), hook_event_name="Stop", last_assistant_message="Ship it?")
+        self.assertEqual(koovi.HOOK_OUTPUT, {})
+        self.assertEqual(len(self.jobs), 1, "spoken as always")
+
+    def test_other_tools_get_no_question_back(self):
+        self.go_away()
+        path = transcript(self.tmp / "t.jsonl", tool_uses=2, assistant_text="Ship it?")
+        self.hook("stop", transcript_path=str(path), last_assistant_message="Ship it?")
+        self.assertEqual((koovi.HOOK_OUTPUT, self.posts(), self.jobs), ({}, [], []))
+
+    def test_the_idle_notice_for_a_question_sends_nothing(self):
+        self.go_away()
+        path = transcript(self.tmp / "t.jsonl", tool_uses=2, assistant_text="Ship it?")
+        self.hook("notification", notification_type="idle_prompt", transcript_path=str(path))
+        self.assertEqual(self.posts(), [])
+
+    def test_the_hook_prints_its_answer_for_claude_code(self):
+        import contextlib
+        import io
+        self.addCleanup(setattr, koovi, "cmd_hook", koovi.cmd_hook)
+        koovi.cmd_hook = lambda event: koovi.HOOK_OUTPUT.update({"decision": "block", "reason": "r"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(koovi.main(["koovi.py", "stop"]), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"decision": "block", "reason": "r"})
+
+    def test_a_tag_pings_only_you(self):
+        discord = FakeDiscord([204, 204])
+        self.addCleanup(discord.close)
+        self.assertEqual(koovi.cmd_set("discord_user_id", "123456789012345678"), 0)
+        self.assertTrue(koovi.discord_send("Boss, **payments** is blocked.", url=discord.url, tag=True)[0])
+        self.assertTrue(koovi.discord_send("Boss, **payments**: all good.", url=discord.url)[0])
+        tagged, plain = (r["body"] for r in discord.seen)
+        self.assertEqual(tagged, {"content": "<@123456789012345678> Boss, **payments** is blocked.",
+                                  "allowed_mentions": {"parse": [], "users": ["123456789012345678"]}})
+        self.assertEqual(plain["allowed_mentions"], {"parse": []})
+        self.assertEqual(koovi.cmd_set("discord_user_id", "tony"), 1)
+
+    def test_a_permission_names_the_command_and_hides_keys(self):
+        self.go_away()
+        path = self.tmp / "t.jsonl"
+        path.write_text("\n".join(json.dumps(x) for x in [
+            {"type": "user", "message": {"role": "user", "content": "install"}},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "name": "Bash", "id": "a",
+                 "input": {"command": "API_KEY=sk-live1234567890abcdef npm install"}}]}}]) + "\n")
+        self.hook("notification", notification_type="permission_prompt", transcript_path=str(path),
+                  message="Claude needs your permission to use Bash")
+        [post] = self.posts()
+        self.assertEqual(post["text"].splitlines()[0],
+                         "Boss, **payments** is blocked: Claude needs permission to run `API_KEY=*** npm install`.")
+        self.assertNotIn("sk-live", post["text"])
+
+    def test_a_permission_goes_even_when_it_would_only_chime(self):
+        self.go_away()
+        koovi.set_config_value("permission_always_speak", False)
+        self.hook("notification", notification_type="permission_prompt", message="needs permission")
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_a_turn_that_breaks_is_sent_while_away_and_only_noted_otherwise(self):
+        self.hook("stop_failure", error="rate_limit")
+        self.assertEqual(self.posts(), [])
+        self.assertIn("ended on an error", self.diary())
+        self.go_away()
+        self.hook("stop_failure", error="rate_limit")
+        [post] = self.posts()
+        self.assertEqual(post["text"], "Boss, **payments** stopped: Claude hit its rate limit.\nCome back when you can.")
+
+    def test_a_finished_task_sends_nothing_unless_you_ask_for_it(self):
+        self.go_away()
+        path = transcript(self.tmp / "t.jsonl", tool_uses=3)
+        self.hook("stop", transcript_path=str(path))
+        self.assertEqual((self.posts(), self.jobs), ([], []))
+        self.assertIn("'done' is not sent", self.diary())
+
+    def test_done_is_sent_when_added(self):
+        self.go_away()
+        koovi.CONFIG_PATH.write_text(koovi.CONFIG_PATH.read_text() + "away_for: [asking, done]\n")
+        path = transcript(self.tmp / "t.jsonl", tool_uses=3)
+        self.hook("stop", transcript_path=str(path))
+        self.assertEqual([p["text"] for p in self.posts()], ["Boss, **payments** is done."])
+
+    def test_your_window_and_quiet_hours_do_not_hold_it_back(self):
+        self.go_away()
+        self.addCleanup(setattr, koovi, "is_focused", koovi.is_focused)
+        koovi.is_focused = lambda folder: (True, "Code", "payments")
+        self.addCleanup(setattr, koovi, "in_quiet_hours", koovi.in_quiet_hours)
+        koovi.in_quiet_hours = lambda cfg: True
+        self.hook("notification", notification_type="permission_prompt", message="x")
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_off_and_muted_send_nothing(self):
+        self.go_away()
+        koovi.set_project_mute("payments", True)
+        self.hook("notification", notification_type="permission_prompt", message="x")
+        koovi.set_project_mute("payments", False)
+        koovi.set_config_value("enabled", False)
+        self.hook("notification", notification_type="permission_prompt", message="x")
+        self.assertEqual(self.posts(), [])
+
+    def test_away_with_the_link_gone_speaks_as_before(self):
+        self.go_away()
+        koovi.WEBHOOK_FILE.unlink()
+        self.hook("notification", notification_type="permission_prompt", message="x")
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(len(self.jobs), 1, "nobody would hear anything otherwise")
+        self.assertIn("no Discord webhook is set, so speaking instead", self.diary())
+
+    def test_a_waiting_permission_goes_to_discord_once_a_waiting_question_does_not(self):
+        sent, said = [], []
+        self.addCleanup(setattr, koovi, "post_with_retries", koovi.post_with_retries)
+        koovi.post_with_retries = lambda job, waits=(0,): sent.append(job["text"]) or True
+        self.addCleanup(setattr, koovi, "intimate", koovi.intimate)
+        koovi.intimate = lambda cfg, job, line, kind: said.append(line)
+        koovi.set_config_value("timing.reminder_after_seconds", 0)
+        self.go_away()
+        now = time.time()
+        with koovi.locked_state() as st:
+            st["sessions"]["s1"] = {"folder": "payments", "first_seen": now - 600, "last_seen": now, "last_prompt": now - 40}
+        job = {"session": "s1", "project": "Payments", "folder": "payments", "kind": "permission", "line": "Payments needs a yes.",
+               "held": True, "spoken_at": now, "reminders": 1, "voice": True, "light": False,
+               "question": "", "detail": "run `npm install`"}
+        koovi.cmd_announce(json.dumps(job))
+        self.assertEqual(said, [])
+        self.assertEqual(sent, ["Boss, **Payments** is blocked: Claude needs permission to run `npm install`.\n"
+                                "Come back when you can."])
+        sent.clear()
+        job.update({"kind": "asking", "spoken_at": time.time() + 1})
+        koovi.cmd_announce(json.dumps(job))
+        self.assertEqual((sent, said), ([], []))
+
+    # --- sending, for real, to a Discord stand-in on this machine
+
+    def test_what_goes_over_the_wire(self):
+        discord = FakeDiscord([204])
+        self.addCleanup(discord.close)
+        sent, why, _ = koovi.discord_send("Boss, **payments**: deployed.\n@everyone look", url=discord.url)
+        self.assertTrue(sent, why)
+        [req] = discord.seen
+        self.assertEqual(req["method"], "POST")
+        self.assertEqual(req["body"], {"content": "Boss, **payments**: deployed.\n@everyone look",
+                                       "allowed_mentions": {"parse": []}})
+        self.assertTrue(req["headers"]["User-Agent"].startswith("DiscordBot (https://github.com/tjmode/koovi, "))
+
+    def test_a_rate_limit_waits_and_tries_again(self):
+        discord = FakeDiscord([429, 204])
+        self.addCleanup(discord.close)
+        self.assertTrue(koovi.discord_send("hi", url=discord.url)[0])
+        self.assertEqual(len(discord.seen), 2)
+
+    def test_a_deleted_webhook_is_not_tried_again_and_the_link_stays_secret(self):
+        discord = FakeDiscord([404, 404, 404])
+        self.addCleanup(discord.close)
+        self.connect(discord.url)
+        koovi.time.sleep = lambda s: None
+        self.assertFalse(koovi.post_with_retries({"text": "hi", "project": "payments", "kind": "asking"}))
+        self.assertEqual(len(discord.seen), 1)
+        self.assertIn("deleted or the link is wrong", self.diary())
+        self.assertNotIn("SeCrEt", self.diary())
+
+    def test_a_network_failure_is_tried_again_later(self):
+        discord = FakeDiscord()
+        url = discord.url
+        discord.close()  # nobody listening: like having no internet
+        self.connect(url)
+        koovi.time.sleep = lambda s: None
+        self.assertFalse(koovi.post_with_retries({"text": "hi", "project": "p", "kind": "asking"}, waits=(0, 0)))
+        self.assertIn("could not reach Discord", self.diary())
+        self.assertIn("trying again", self.diary())
+        self.assertNotIn("SeCrEt", self.diary())
+
+    # --- reports Claude sends when you asked for one
+
+    def test_a_report_is_refused_while_you_are_here(self):
+        self.connect()
+        self.assertEqual(koovi.cmd_away("send", "deploy finished"), 1)
+
+    def test_a_report_names_the_project_and_keeps_three_lines(self):
+        discord = FakeDiscord([204])
+        self.addCleanup(discord.close)
+        self.go_away()
+        self.connect(discord.url)
+        self.assertEqual(koovi.cmd_away("send", "--project", "Payments", "Deploy done.\\nLive site checked.\\nAll good.\\nextra"), 0)
+        self.assertEqual(discord.seen[0]["body"]["content"],
+                         "Boss, **Payments**: Deploy done.\nLive site checked.\nAll good.")
+        self.assertEqual(self.posts(), [], "a normal report goes once")
+
+    def test_the_project_is_found_from_a_folder_inside_it(self):
+        with koovi.locked_state() as st:
+            st["sessions"]["s1"] = {"folder": "payments", "cwd": "/work/payments", "last_seen": time.time()}
+        self.assertEqual(koovi.project_for_cwd("/work/payments/api/src")[0], "payments")
+        self.assertEqual(koovi.project_for_cwd("/elsewhere/tool")[0], "tool")
+
+    def test_an_important_report_goes_twice_unless_you_are_back(self):
+        discord = FakeDiscord([204, 204])
+        self.addCleanup(discord.close)
+        self.go_away()
+        self.connect(discord.url)
+        self.assertEqual(koovi.cmd_away("send", "--important", "--project", "Payments", "Live is down."), 0)
+        [again] = self.posts()
+        self.assertEqual(again["delay"], 300)
+        self.assertTrue(again["text"].startswith("Again: Boss, **Payments**: Live is down."))
+        koovi.time.sleep = lambda s: None
+        self.assertEqual(koovi.cmd_away_post(json.dumps(again)), 0)
+        self.assertEqual(len(discord.seen), 2)
+        koovi.set_config_value("away", False)
+        self.assertEqual(koovi.cmd_away_post(json.dumps(again)), 1)
+        self.assertEqual(len(discord.seen), 2, "you came back: the second copy stays home")
+        self.assertIn("you are back", self.diary())
+
+    # --- words
+
+    def test_keys_and_tokens_are_hidden(self):
+        for text, hidden in (("curl -H 'Authorization: Bearer abc123def456ghi789' x", "abc123def456"),
+                             ("export GITHUB_TOKEN=ghp_abcdefghijklmnop1234", "ghp_"),
+                             ("psql postgres://admin:hunter2@db.example.com/app", "hunter2"),
+                             ("deploy --api-key q8Zr2Lm9Xc4Vb7Nn1Kd3Fg", "q8Zr2"),
+                             ("aws s3 ls AKIAIOSFODNN7EXAMPLE1", "AKIAIOSFODNN"),
+                             ("token is Ab3dEf6hIj9kLm2nOp5qRs8tUv", "Ab3dEf"),
+                             ("echo eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig", "eyJhbGci")):
+            self.assertNotIn(hidden, koovi.redact(text), text)
+        for keep in ("npm install", "git push origin main", "pytest tests/test_payments.py -k checkout",
+                     "cd /Users/me/Desktop/2026-11-28-feat-away-mode-discord-plan"):
+            self.assertEqual(koovi.redact(keep), keep)
+
+    def test_what_claude_asks_to_do_in_a_few_words(self):
+        self.assertEqual(koovi.describe_tool("Bash", {"command": "npm install\nnpm test"}), "run `npm install`")
+        self.assertEqual(koovi.describe_tool("Edit", {"file_path": "/a/b/app.py"}), "edit `app.py`")
+        self.assertEqual(koovi.describe_tool("WebFetch", {"url": "https://example.com/x"}), "open example.com")
+        self.assertEqual(koovi.describe_tool("mcp__github__create_pr", {}), "use create_pr (github)")
+        self.assertEqual(koovi.describe_tool("shell", '{"command": ["git", "push"]}'), "run `git push`")
+        self.assertTrue(len(koovi.describe_tool("Bash", {"command": "x" * 500})) < 100)
+
+    def test_a_project_name_cannot_bold_or_ping_by_itself(self):
+        text = koovi.away_text(self.cfg, "done", "my_*app*")
+        self.assertEqual(text, "Boss, **my\\_\\*app\\*** is done.")
+
+    def test_settings_and_status_show_away(self):
+        self.go_away()
+        snap = koovi.settings_snapshot()
+        self.assertEqual((snap["away"], snap["away_ready"]), (True, True))
+        self.assertIn("Koovi is AWAY", koovi.away_notice(koovi.load_config()))
+
+
 class Packaging(unittest.TestCase):
     def test_versions_agree(self):
         manifest = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
@@ -957,7 +1404,8 @@ class Packaging(unittest.TestCase):
 
     def test_hooks_cover_every_event_koovi_handles(self):
         hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
-        self.assertEqual(set(hooks), {"UserPromptSubmit", "Stop", "Notification", "SubagentStop", "SessionEnd"})
+        self.assertEqual(set(hooks), {"UserPromptSubmit", "Stop", "Notification", "SubagentStop", "SessionEnd",
+                                      "StopFailure"})
         for groups in hooks.values():
             for g in groups:
                 for h in g["hooks"]:

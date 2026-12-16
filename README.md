@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/tjmode/koovi/actions/workflows/ci.yml"><img src="https://github.com/tjmode/koovi/actions/workflows/ci.yml/badge.svg" alt="tests"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.0.0-2ea44f" alt="version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-2.0.0-2ea44f" alt="version"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-blue" alt="licence"></a>
   <img src="https://img.shields.io/badge/macOS-ready-black?logo=apple&logoColor=white" alt="macOS">
   <img src="https://img.shields.io/badge/Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Cursor-supported-6b46c1" alt="Claude Code, Codex, Cursor">
@@ -31,7 +31,10 @@ Work in one window while three others run in Claude Code, Codex or Cursor.
   FaceTime) or dictating, and it waits until you are done.
 - **It pauses your music.** Apple Music and Spotify are turned down, and videos in the browser are
   paused and play on from the same spot after.
-- **Nothing leaves your machine.** No account, no network code, MIT licensed.
+- **It reaches you when you are away.** Say "I'm away" and the voice goes quiet: when Claude asks
+  something, needs a permission or stops on an error, a short Discord message reaches your phone.
+- **Nothing leaves your machine unless you say so.** No account, MIT licensed. Only away mode sends
+  anything, only to your own Discord, and only while it is on.
 
 ## Install
 
@@ -77,6 +80,7 @@ Type `/koovi:` in Claude Code and they all appear. The same words work after `./
 | Command | What it does |
 | :--- | :--- |
 | `/koovi:settings` | **start here**: turn it on or off, voice or screen light, quiet during calls, by clicking |
+| `/koovi:away` | away mode: `on`, `off`, `test`. Claude also uses it when you say you are leaving |
 | `/koovi:status` | how it is set, and the last few decisions |
 | `/koovi:log` | why it spoke, or why it stayed quiet |
 | `/koovi:doctor` | check every part, and name what is missing |
@@ -118,6 +122,34 @@ and nothing tells Koovi that you did.
   <img src="assets/koovi-light.gif" alt="A red frame pulsing around the screen with the session named in the corner" width="860">
 </p>
 
+## When you are away
+
+Going to sleep, or out, while Claude keeps working? Tell Claude ("I'll be sleeping, message me once
+the deploy is live"), or click **I'm away** in the menu bar. While away is on:
+
+- Koovi stays silent: no voice, no screen light.
+- When Claude needs a permission or stops on an error, you get two lines on Discord. When it ends
+  with a question, Koovi first asks that Claude whether it is really stuck, so "shall I do more?"
+  never reaches your phone. Like
+  > Boss, **Payments** is blocked: Claude needs permission to run `npm install`.
+  > Come back when you can.
+- Messages that need you tag you, so your phone rings: set `discord_user_id` (Discord: Settings ›
+  Advanced › Developer Mode, then right-click your name › Copy User ID).
+- Only when you asked for a report ("notify me when…"), Claude watches the work and sends it itself: "deploy finished, live
+  site checked". Something broken live is sent twice, five minutes apart, unless you are back.
+- A task that only finishes sends nothing. Add `done` to `away_for` in the settings to change that.
+- Keys and tokens in a command are hidden before anything is sent.
+
+**Connect Discord once.** In your Discord server: Server Settings › Integrations › Webhooks ›
+New Webhook › Copy Webhook URL. Then paste it in the box Claude Code shows when you install Koovi
+(later: `/plugin configure koovi@koovi`), or in **Connect Discord…** in the Koovi menu bar. Never
+paste it in a chat: the link is a secret. Koovi keeps it in `~/.koovi/discord-webhook`, readable
+only by you, and never writes it in the diary. `/koovi:away test` sends a test message. To hear the
+phone, set that Discord channel's notifications to All Messages.
+
+Back at the desk: click **I'm away** again, or `/koovi:away off`. Away mode works for Claude Code on
+your own computer, also while it watches a deploy in the cloud; not inside a cloud Claude session.
+
 ## The menu bar icon
 
 On a Mac, Koovi puts a small waveform in the menu bar the first time a session sends a message.
@@ -136,8 +168,9 @@ The icon gets a slash through it while Koovi is off.
 
 - Everything is in `~/.koovi/config.yaml`, explained line by line inside
   [`config.example.yaml`](config.example.yaml): the sentences it says, per-project names, timings.
-- It reads the end of the session transcript, writes only to `~/.koovi`, and has no network code.
-  Nothing leaves your machine. `/koovi:log` shows every decision it ever made.
+- It reads the end of the session transcript and writes only to `~/.koovi`. The one thing that goes
+  over the network is away mode, to your own Discord webhook, while it is on. `/koovi:log` shows every
+  decision it ever made, and every message it sent.
 - macOS is in daily use. Windows and Linux are written but untested, and `/koovi:doctor` says what
   a machine is missing. Reports from either are the most useful thing you can send.
 - Remove it with `/plugin uninstall koovi`, or `python3 install.py --uninstall`.
